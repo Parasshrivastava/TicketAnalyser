@@ -1,0 +1,29 @@
+spring:
+  application:
+    name: TicketAnalyser
+
+  ai:
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+      chat:
+        model: ${OLLAMA_MODEL}
+
+server:
+  port: 8080
+
+management:
+    endpoints:
+        web:
+        exposure:
+            include: health,info
+
+TicketAnalyser:
+  concurrency:
+    pool-size: 10                    # worker threads ("cooks")
+    queue-capacity: 100              # tasks waiting for a free thread
+    llm-max-concurrent: 3            # semaphore permits: LLM calls allowed at the same time
+    llm-acquire-timeout-seconds: 60  # never wait forever for a permit
+
+logging:
+  level:
+    com.ticketai: DEBUG

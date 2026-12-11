@@ -1,0 +1,92 @@
+### The 5 sample tickets. Run them from IntelliJ (HTTP Client) or VS Code (REST Client extension).
+### curl versions are in README.md.
+
+### 1. Payment deducted but order not placed  -> expect PAYMENT / CRITICAL
+POST http://localhost:8080/api/tickets/analyze
+Content-Type: application/json
+
+{
+  "subject": "Payment deducted but order not placed",
+  "description": "I paid Rs 2,499 using UPI. The money was deducted from my bank account but the app shows no order and I got no confirmation email."
+}
+
+### 2. Unable to log in  -> expect LOGIN_ACCOUNT / HIGH
+POST http://localhost:8080/api/tickets/analyze
+Content-Type: application/json
+
+{
+  "subject": "Unable to log in",
+  "description": "Since yesterday I can't log in. It says invalid password even after I reset it twice."
+}
+
+### 3. Refund not received  -> expect REFUND / MEDIUM
+POST http://localhost:8080/api/tickets/analyze
+Content-Type: application/json
+
+{
+  "subject": "Refund not received",
+  "description": "I returned my shoes 10 days ago and the pickup was done, but I still haven't received the refund."
+}
+
+### 4. Application crashing  -> expect TECHNICAL_ISSUE / HIGH
+POST http://localhost:8080/api/tickets/analyze
+Content-Type: application/json
+
+{
+  "subject": "Application crashing",
+  "description": "The Android app crashes as soon as I open the cart. I'm on Android 14 and the latest app version."
+}
+
+### 5. Change registered email  -> expect ACCOUNT_CHANGE / LOW
+POST http://localhost:8080/api/tickets/analyze
+Content-Type: application/json
+
+{
+  "subject": "Change registered email",
+  "description": "I want to change my registered email from my old work address to my personal one."
+}
+
+### 6. Validation error  -> expect 400
+POST http://localhost:8080/api/tickets/analyze
+Content-Type: application/json
+
+{
+  "subject": "",
+  "description": "Something"
+}
+
+########## DAY 2: batches ##########
+### Tip: for bigger batches use samples/batch-20.json with curl (see README).
+
+### 7. Small batch, SEQUENTIAL baseline
+POST http://localhost:8080/api/tickets/batch?mode=SEQUENTIAL
+Content-Type: application/json
+
+{
+  "tickets": [
+    { "subject": "Payment deducted but order not placed", "description": "Rs 2,499 deducted via UPI, no order shown." },
+    { "subject": "Unable to log in", "description": "Invalid password even after reset." },
+    { "subject": "Refund not received", "description": "Returned shoes 10 days ago, no refund yet." },
+    { "subject": "Application crashing", "description": "Android app crashes when opening the cart." },
+    { "subject": "Change registered email", "description": "Please change my registered email." },
+    { "subject": "Charged twice for one order", "description": "Card charged twice for order 88213." }
+  ]
+}
+
+### 8. Same batch, COMPLETABLE_FUTURE. Compare wallClockMs and speedup with #7.
+POST http://localhost:8080/api/tickets/batch?mode=COMPLETABLE_FUTURE
+Content-Type: application/json
+
+{
+  "tickets": [
+    { "subject": "Payment deducted but order not placed", "description": "Rs 2,499 deducted via UPI, no order shown." },
+    { "subject": "Unable to log in", "description": "Invalid password even after reset." },
+    { "subject": "Refund not received", "description": "Returned shoes 10 days ago, no refund yet." },
+    { "subject": "Application crashing", "description": "Android app crashes when opening the cart." },
+    { "subject": "Change registered email", "description": "Please change my registered email." },
+    { "subject": "Charged twice for one order", "description": "Card charged twice for order 88213." }
+  ]
+}
+
+### 9. Look up one result (paste a ticketId from a batch response)
+GET http://localhost:8080/api/tickets/results/PASTE-TICKET-ID-HERE

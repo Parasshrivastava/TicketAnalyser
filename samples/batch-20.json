@@ -1,0 +1,84 @@
+{
+  "tickets": [
+    {
+      "subject": "Payment deducted but order not placed",
+      "description": "I paid Rs 2,499 by UPI. Money was deducted but no order shows in the app."
+    },
+    {
+      "subject": "Unable to log in",
+      "description": "It says invalid password even after resetting it twice."
+    },
+    {
+      "subject": "Refund not received",
+      "description": "Returned my shoes 10 days ago, pickup done, still no refund."
+    },
+    {
+      "subject": "Application crashing",
+      "description": "The Android app crashes whenever I open the cart."
+    },
+    {
+      "subject": "Change registered email",
+      "description": "Please change my registered email to my personal address."
+    },
+    {
+      "subject": "Charged twice for one order",
+      "description": "My card was charged twice for order 88213."
+    },
+    {
+      "subject": "Account locked",
+      "description": "My account got locked after a few wrong attempts. I need access urgently."
+    },
+    {
+      "subject": "Refund status",
+      "description": "When will I get the refund for my cancelled order?"
+    },
+    {
+      "subject": "Page not loading",
+      "description": "The checkout page keeps loading and never finishes on Chrome."
+    },
+    {
+      "subject": "Update phone number",
+      "description": "I changed my number and want to update my phone on the account."
+    },
+    {
+      "subject": "Payment failed but amount debited",
+      "description": "Payment failed message shown, but my bank shows the amount debited."
+    },
+    {
+      "subject": "Forgot password link not working",
+      "description": "The forgot password email link gives an error page."
+    },
+    {
+      "subject": "Partial refund",
+      "description": "I received only part of my refund for a returned item."
+    },
+    {
+      "subject": "App freezes on login screen",
+      "description": "The iOS app freezes on the splash screen after the last update."
+    },
+    {
+      "subject": "Change delivery address",
+      "description": "I need to change the address on my account before my next order."
+    },
+    {
+      "subject": "Coupon not applied",
+      "description": "The coupon SAVE10 was not applied at checkout."
+    },
+    {
+      "subject": "Wrong item delivered",
+      "description": "I ordered a blue shirt but received a red one."
+    },
+    {
+      "subject": "Bug in order history",
+      "description": "Order history shows orders from another account."
+    },
+    {
+      "subject": "Double debit on wallet top-up",
+      "description": "Wallet top-up of Rs 500 debited twice from my bank."
+    },
+    {
+      "subject": "General question",
+      "description": "Do you deliver to Andaman and Nicobar Islands?"
+    }
+  ]
+}
