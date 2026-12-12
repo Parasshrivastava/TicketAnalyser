@@ -31,7 +31,8 @@ No linter is configured. The only test is the `@SpringBootTest` context-load tes
 
 ## Configuration
 
-- `.env` (loaded by `springboot4-dotenv`) provides `OLLAMA_BASE_URL` and `OLLAMA_MODEL`. `application.yaml` maps them to `spring.ai.ollama.*`. `OLLAMA_MODEL` has **no default**, so `.env` (or the env var) must be present for the real analyser.
+- `.env` (loaded by `springboot4-dotenv`) provides `OLLAMA_BASE_URL` and `OLLAMA_MODEL`. `application.yaml` maps them to `spring.ai.ollama.*` (model falls back to `llama3.2:3b`).
+- `TicketAnalyser.concurrency.*` in `application.yaml` sizes the batch worker pool and the LLM semaphore.
 - `application-fake.yaml` sets the fake analyser's `TicketAnalyser.fake.min-delay-ms` / `max-delay-ms`.
 
 ## Architecture
@@ -43,13 +44,11 @@ Package root: `com.Rps.TicketAnalyser` (capitalised package names such as `Contr
 - **Structured output must stay native.** The prompt uses `.advisors(AdvisorParams.ENABLE_NATIVE_STRUCTURED_OUTPUT)`, so Spring AI sends the `TicketAnalysis` JSON schema as Ollama's `format` field (constrained decoding). Small local models (llama3.2 1b/3b) produce truncated or schema-echo JSON with prompt-only format instructions, so do not remove this.
 - **`TicketAnalysis` is the LLM contract.** Its `@JsonPropertyDescription` texts and the `Category` / `Priority` enum values go into the generated schema and act as per-field instructions to the model. Changing field names, descriptions or enum constants changes model behaviour. It intentionally has no ticket id; the controller attaches the id (a random UUID) in `TicketAnalysisResponse`.
 - **Priority rules live in two places:** the LLM system prompt (`TicketPrompts.SYSTEM`) and the hard-coded keyword rules in `fakeTicketAnalyser` (first match wins). Keep them in step when changing triage semantics. `CRITICAL` means the customer has lost money.
-- **Error mapping (`GlobalExceptionHandler`, RFC 9457 `ProblemDetail`):** validation errors → 400 "Invalid ticket", unreadable JSON → 400 "Malformed request", `AnalysisFailedException` → 502 "Ticket analysis failed". The analyser converts Jackson parse failures (`tools.jackson.core.JacksonException`, which is Jackson 3) and null `category`/`priority` into `AnalysisFailedException`. Any other exception falls through to a default 500.
+- **Error mapping (`GlobalExceptionHandler`, RFC 9457 `ProblemDetail`):** validation errors → 400 "Invalid ticket", unreadable JSON → 400 "Malformed request", bad query param such as `?mode=FOO` → 400 "Invalid parameter", `AnalysisFailedException` → 502 "Ticket analysis failed". The analyser converts Jackson parse failures (`tools.jackson.core.JacksonException`, which is Jackson 3) and null `category`/`priority` into `AnalysisFailedException`. Any other exception falls through to a default 500.
 - Jackson 3 is used for runtime parsing (`tools.jackson.*`), while annotations still come from `com.fasterxml.jackson.annotation`.
 - `Experiments/` holds unrelated learning scratch code (not part of the service).
 
 ## Known issues
 
-- `logging.level.com.ticketai: DEBUG` targets the wrong package (should be `com.Rps.TicketAnalyser`), so analyser debug logs don't print.
-- `management.endpoints.web.exposure` is mis-indented (not nested under `web`), so the actuator exposure setting is ignored.
-- `GlobalExceptionHandler` uses `java.util.logging` with an SLF4J-style `{}` placeholder concatenated into the string; the rest of the code uses SLF4J.
+- `BatchTicketService` calls `limiter.resetStats()` per batch, so `peakConcurrentLlm` is unreliable when batches overlap.
 - With `llama3.2:3b`, JSON shape is reliable but category accuracy is mixed (for example login → `TECHNICAL_ISSUE`, phone change → `LOGIN_ACCOUNT`).

@@ -6,16 +6,16 @@ spring:
     ollama:
       base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
       chat:
-        model: ${OLLAMA_MODEL}
+        model: ${OLLAMA_MODEL:llama3.2:3b}   # fallback = a model that exists locally
 
 server:
   port: 8080
 
 management:
-    endpoints:
-        web:
-        exposure:
-            include: health,info
+  endpoints:
+    web:
+      exposure:
+        include: health,info
 
 TicketAnalyser:
   concurrency:
@@ -26,4 +26,4 @@ TicketAnalyser:
 
 logging:
   level:
-    com.ticketai: DEBUG
+    com.Rps.TicketAnalyser: DEBUG

@@ -1,5 +1,10 @@
 package com.Rps.TicketAnalyser.ai;
 
+import com.Rps.TicketAnalyser.Analyser.fakeTicketAnalyser;
+import com.Rps.TicketAnalyser.domain.Category;
+import com.Rps.TicketAnalyser.domain.Priority;
+import com.Rps.TicketAnalyser.domain.Ticket;
+import com.Rps.TicketAnalyser.domain.TicketAnalysis;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -10,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class FakeTicketAnalyzerTest {
 
-    private final FakeTicketAnalyzer analyzer = new FakeTicketAnalyzer(0, 0);
+    private final fakeTicketAnalyser analyzer = new fakeTicketAnalyser(0l, 0l);
 
     @Test
     void paymentDeductedIsCritical() {

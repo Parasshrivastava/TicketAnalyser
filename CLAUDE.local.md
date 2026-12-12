@@ -13,7 +13,7 @@ For each ticket it returns a **category**, a **priority**, a one-line **summary*
 | Spring Boot | 4.2.0 (`spring-boot-starter-webmvc`, `-validation`, `-actuator`) |
 | Spring AI | 2.1.0 (`spring-ai-starter-model-ollama`, via `spring-ai-bom`) |
 | LLM runtime | Ollama, local at `http://localhost:11434` |
-| Model in use | `llama3.2:1b` (from `.env`) |
+| Model in use | `llama3.2:3b` (from `.env`; was `llama3.2:1b` until 2026-12-07) |
 | Env loading | `me.paulschwarz:springboot4-dotenv` (reads `.env`) |
 | Build | Maven wrapper (`./mvnw`) |
 
@@ -46,9 +46,11 @@ For each ticket it returns a **category**, a **priority**, a one-line **summary*
 
 ### Configuration
 - `application.yaml`: app name, `spring.ai.ollama.base-url` = `${OLLAMA_BASE_URL:http://localhost:11434}`,
-  `spring.ai.ollama.chat.model` = `${OLLAMA_MODEL:gpt-4}`, `server.port=8080`.
+  `spring.ai.ollama.chat.model` = `${OLLAMA_MODEL:llama3.2:3b}`, `server.port=8080`,
+  `TicketAnalyser.concurrency.*` (pool-size 10, queue-capacity 100, llm-max-concurrent 3, llm-acquire-timeout-seconds 60),
+  actuator exposes `health,info`, `logging.level.com.Rps.TicketAnalyser=DEBUG`.
 - `application-fake.yaml`: `TicketAnalyser.fake.min-delay-ms=1000`, `max-delay-ms=3000`.
-- `.env`: `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=llama3.2:1b`.
+- `.env`: `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=llama3.2:3b`.
 
 ### Running
 ```bash
@@ -62,7 +64,7 @@ For each ticket it returns a **category**, a **priority**, a one-line **summary*
 ./mvnw spring-boot:run -Dspring-boot.run.arguments="--server.port=8081"
 ```
 
-### Config issues found
+### Config issues found (all three FIXED on 2026-12-12, see 3.9)
 - The fallback model `gpt-4` does not exist in Ollama. If `.env` is missing, every call fails. Use a local default such as `llama3.2:3b`.
 - `logging.level.com.ticketai: DEBUG` targets the wrong package. The code is in `com.Rps.TicketAnalyser`, so the analyser's debug logs never print.
 - `management.endpoints.web.exposure.include` has wrong indentation (`exposure` is not nested under `web`), so the exposure setting is ignored.
@@ -224,3 +226,136 @@ Forced-failure test (proxy cut the last character off the model reply): **HTTP 5
 Remaining issues:
 - The JSON shape is now reliable, but classification quality with the 3b model is mixed (2 of 3 categories wrong). Replies sometimes break the prompt rules: the login reply asks for an order ID and promises escalation. Options: a larger model, few-shot examples in `TicketPrompts`, or lower temperature.
 - `GlobalExceptionHandler` uses `java.util.logging` with an SLF4J-style `{}` placeholder, so it logs `Analysis failed: {}LLM returned...`. Switch to SLF4J `log.warn("Analysis failed: {}", ex.getMessage())`.
+
+### 3.8 Batch processing feature tested (2026-12-12)
+New code under test: `BatchController` (`POST /api/tickets/batch?mode=...`, `GET /api/tickets/results/{ticketId}`), `BatchTicketService` (modes `SEQUENTIAL`, `EXECUTOR`, `COMPLETABLE_FUTURE`), `LlmConcurrencyLimiter` (fair `Semaphore`, 3 permits, 60 s acquire timeout), `ExecutorConfig` (`ticketExecutor`: fixed 10 threads, queue 100, `AbortPolicy`, threads named `ticket-worker-N`), `TicketResultStore` (in-memory `ConcurrentHashMap`).
+
+**Unit tests:** `./mvnw test` gave **7 of 7 passing** (`TicketAnalyserApplicationTests` 1, `FakeTicketAnalyzerTest` 3, `BatchTicketServiceTest` 3). In `BatchTicketServiceTest`, 12 tickets took 2514 ms sequentially and about 820 ms with EXECUTOR or COMPLETABLE_FUTURE (about 3x faster). At most 3 of 3 LLM calls ran at once.
+
+**API, `fake` profile, port 8090**, with a 6-ticket batch (payment, refund, login, crash, phone change, general question):
+
+| Mode | HTTP | Wall clock | Sum of LLM time | Speedup | Peak LLM calls at once | Threads |
+|---|---|---|---|---|---|---|
+| SEQUENTIAL | 200 | 9136 ms | 9131 ms | 1.0x | 1 of 3 | `http-nio-8090-exec-4` (request thread) |
+| EXECUTOR | 200 | 4860 ms | 13480 ms | 2.77x | 3 of 3 | `ticket-worker-1..6` |
+| COMPLETABLE_FUTURE | 200 | 4452 ms | 12623 ms | 2.84x | 3 of 3 | `ticket-worker-*` |
+
+- All 6 tickets were classified correctly in every mode (PAYMENT/CRITICAL, REFUND/MEDIUM, LOGIN_ACCOUNT/HIGH, TECHNICAL_ISSUE/HIGH, ACCOUNT_CHANGE/LOW, OTHER/LOW).
+- In the concurrent modes, tickets 4 to 6 show `waitMs` of about 1.0 to 2.9 s, which is time spent waiting for a semaphore permit. This shows the limiter working.
+- A request with no `mode` used `COMPLETABLE_FUTURE`.
+
+| Check | Result |
+|---|---|
+| `POST /analyze`, payment ticket | 200, PAYMENT/CRITICAL, 2.4 s |
+| `POST /analyze`, empty body fields | 400 "Invalid ticket" (subject and description required) |
+| `GET /results/{id}`, id from a batch | 200, stored `TicketResult` |
+| `GET /results/nope` | 404 |
+| `POST /batch`, `{"tickets":[]}` | 400 "tickets list cannot be empty" |
+| `POST /batch`, malformed JSON | 400 "Malformed request" |
+| `POST /batch?mode=FOO` | 400, but Spring's default error body, not a ProblemDetail |
+| `POST /batch`, a ticket with `"subject":""` | **200, processed as OTHER/LOW (bug, see below)** |
+
+**API, default profile (Ollama `llama3.2:3b`), port 8091:**
+- `POST /analyze`, payment ticket: 200, PAYMENT/CRITICAL, 24.6 s.
+- `POST /batch` with 4 tickets (COMPLETABLE_FUTURE): 200 in 40.7 s. Sum of LLM time 97.3 s, speedup 2.39x, peak 3 of 3, all 4 SUCCESS. The 4th ticket in line waited 11.2 s for a permit.
+
+  | Ticket | Result | Correct? |
+  |---|---|---|
+  | Payment deducted | TECHNICAL_ISSUE / CRITICAL | priority yes, category should be PAYMENT (the single `/analyze` call got it right) |
+  | Refund not received | REFUND / MEDIUM | yes |
+  | Cannot log in | LOGIN_ACCOUNT / HIGH | yes |
+  | App crash | TECHNICAL_ISSUE / MEDIUM | category yes, priority arguably HIGH (crashes on start) |
+
+**Conclusion:** both controllers work. Concurrency, the semaphore limit, per-ticket failure isolation and the result store all behave as designed.
+
+Issues found:
+1. **[FIXED in 3.9] Bug: tickets inside a batch are not validated.** `@Valid` on `BatchRequest` checks the list (`@NotEmpty`, `@Size(max=100)`) but does not cascade into each `TicketRequest`. Empty or too-long tickets reach the LLM. Fix in `BatchRequest`: `List<@Valid TicketRequest> tickets`.
+2. **[FIXED in 3.9]** An invalid `mode` (`MethodArgumentTypeMismatchException`) has no handler in `GlobalExceptionHandler`, so it returns Spring's default error JSON instead of a ProblemDetail.
+3. `limiter.resetStats()` runs at the start of every batch. Two batches running at the same time reset each other's peak counter, so `peakConcurrentLlm` will be wrong. The limit itself still holds.
+4. Model reply quality with 3b: one reply was cut off at just `"Hi there,"`, two had stray characters (`δustomer`, `œmmer`), and replies include `[Your Name]`. The login reply asked for an order ID.
+5. **[FIXED in 3.9]** Config drift since section 1: `spring.ai.ollama.chat.model` is now `${OLLAMA_MODEL}` with **no fallback** (it was `gpt-4`). The logging level now targets `com.TicketAnalyser`, which is still the wrong package (it should be `com.Rps.TicketAnalyser`). The actuator `exposure` indentation is still wrong.
+
+
+### 3.9 Fixes applied and retested (2026-12-12)
+
+**Changes**
+| File | Change |
+|---|---|
+| `model/BatchRequest.java` | `List<TicketRequest>` → `List<@Valid TicketRequest>`, so each ticket's `@NotBlank` / `@Size` rules are checked. |
+| `ExceptionHandler/GlobalExceptionHandler.java` | New `@ExceptionHandler(MethodArgumentTypeMismatchException.class)`: returns 400 ProblemDetail, title "Invalid parameter", and lists the allowed values when the parameter is an enum. The logger is switched from `java.util.logging` to SLF4J (`log.warn("Analysis failed: {}", ex.getMessage())`). |
+| `application.yaml` | `model: ${OLLAMA_MODEL:llama3.2:3b}` (local fallback); `logging.level.com.Rps.TicketAnalyser: DEBUG` (correct package); `management.endpoints.web.exposure.include` re-indented with 2 spaces so `exposure` is under `web`. |
+
+**How to reproduce**
+
+1. Unit tests:
+   ```bash
+   ./mvnw test
+   ```
+2. Start the app with the fake analyser on port 8090:
+   ```bash
+   ./mvnw spring-boot:run -Dspring-boot.run.profiles=fake -Dspring-boot.run.arguments="--server.port=8090"
+   ```
+3. `batch.json` (6 tickets, one per category):
+   ```json
+   {"tickets":[
+   {"subject":"Payment deducted but order not placed","description":"Paid 1500 via UPI, money debited, no order."},
+   {"subject":"Refund not received","description":"Returned item 10 days ago, refund still pending."},
+   {"subject":"Cannot log in","description":"Password reset did not help, still cannot login."},
+   {"subject":"App crash","description":"App crashes on start after update."},
+   {"subject":"Change phone number","description":"Please update my phone number."},
+   {"subject":"Question","description":"Do you ship to Nepal?"}
+   ]}
+   ```
+4. Requests (`B=http://localhost:8090/api/tickets`, `H="Content-Type: application/json"`):
+   ```bash
+   # batch validation
+   curl -X POST $B/batch -H "$H" -d '{"tickets":[{"subject":"","description":"x"}]}'
+   curl -X POST $B/batch -H "$H" -d '{"tickets":[{"subject":"ok","description":"fine"},{"subject":"no desc"}]}'
+   curl -X POST $B/batch -H "$H" -d '{"tickets":[{"subject":"<201 x characters>","description":"x"}]}'
+   curl -X POST $B/batch -H "$H" -d '{"tickets":[]}'
+   curl -X POST $B/batch -H "$H" -d '{"tickets":['
+   # mode parameter
+   curl -X POST "$B/batch?mode=FOO" -H "$H" -d @batch.json
+   curl -X POST "$B/batch?mode=executor" -H "$H" -d @batch.json
+   # happy path, each mode
+   curl -X POST "$B/batch?mode=SEQUENTIAL" -H "$H" -d @batch.json
+   curl -X POST "$B/batch?mode=EXECUTOR" -H "$H" -d @batch.json
+   curl -X POST "$B/batch?mode=COMPLETABLE_FUTURE" -H "$H" -d @batch.json
+   # single ticket + results lookup
+   curl -X POST $B/analyze -H "$H" -d '{"subject":"Payment deducted but order not placed","description":"Money debited, no order."}'
+   curl $B/results/<ticketId from a batch response>
+   curl $B/results/nope
+   # config checks
+   curl http://localhost:8090/actuator/info
+   ```
+
+**Results**
+
+Unit tests: **7 of 7 passing** (`TicketAnalyserApplicationTests` 1, `FakeTicketAnalyzerTest` 3, `BatchTicketServiceTest` 3).
+
+| Request | HTTP | Response |
+|---|---|---|
+| batch, ticket 0 has empty subject | **400** | `{"detail":"tickets[0].subject: subject is required","status":400,"title":"Invalid ticket"}` (before the fix: 200, processed as OTHER/LOW) |
+| batch, ticket 1 has no description | **400** | `{"detail":"tickets[1].description: description is required",...,"title":"Invalid ticket"}` |
+| batch, 201-char subject | **400** | `{"detail":"tickets[0].subject: subject must be at most 200 characters",...}` |
+| batch, empty list | 400 | `{"detail":"tickets: tickets list cannot be empty",...,"title":"Invalid ticket"}` |
+| batch, malformed JSON | 400 | `{"detail":"Request body is not valid JSON",...,"title":"Malformed request"}` |
+| `?mode=FOO` | **400** | `{"detail":"Invalid value 'FOO' for parameter 'mode'. Allowed values: SEQUENTIAL, EXECUTOR, COMPLETABLE_FUTURE","status":400,"title":"Invalid parameter"}` (before the fix: Spring's default error JSON) |
+| `?mode=executor` (lowercase) | 400 | Rejected because enum values are case-sensitive (only the status code was captured). |
+| `POST /analyze`, payment ticket | 200 | PAYMENT / CRITICAL, `analyzer":"fake"`, 2020 ms |
+| `GET /results/{id}` from the EXECUTOR batch | 200 | stored `TicketResult` |
+| `GET /results/nope` | 404 | |
+| `GET /actuator/info` | 200 | `{}` (exposed now that the indentation is fixed) |
+
+Valid 6-ticket batch, all modes returned 200, 6 of 6 SUCCESS, all categories and priorities correct (PAYMENT/CRITICAL, REFUND/MEDIUM, LOGIN_ACCOUNT/HIGH, TECHNICAL_ISSUE/HIGH, ACCOUNT_CHANGE/LOW, OTHER/LOW):
+
+| Mode | Wall clock | Sum of LLM time | Speedup | Peak LLM calls at once |
+|---|---|---|---|---|
+| SEQUENTIAL | 11040 ms | 11027 ms | 1.0x | 1 of 3 |
+| EXECUTOR | 3799 ms | 10281 ms | 2.71x | 3 of 3 |
+| COMPLETABLE_FUTURE | 4311 ms | 10450 ms | 2.42x | 3 of 3 |
+
+Logging fix confirmed: the app log now has DEBUG lines from the project's own classes, for example
+`DEBUG ... c.R.T.services.LlmConcurrencyLimiter : LLM slot acquired, in-flight=1 [http-nio-8090-exec-9]`.
+
+Still open (from 3.8): `limiter.resetStats()` per batch makes `peakConcurrentLlm` unreliable when batches overlap; reply quality with `llama3.2:3b`.

@@ -3,6 +3,7 @@ package com.Rps.TicketAnalyser.Config;
 
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.util.concurrent.*;
@@ -13,8 +14,9 @@ public class ExecutorConfig {
 
     private static final org.slf4j.Logger logger = LoggerFactory.getLogger(ExecutorConfig.class);
 
-    public ExecutorService ticketExecutor( @Value("${ticket.executor.pool.size}")int poolSize
-            , @Value("${ticket.executor.queue.capacity}")int queueCapacity){
+    @Bean(name = "ticketExecutor", destroyMethod = "shutdown")
+    public ExecutorService ticketExecutor( @Value("${TicketAnalyser.concurrency.pool-size}")int poolSize
+            , @Value("${TicketAnalyser.concurrency.queue-capacity}")int queueCapacity){
 
         ThreadPoolExecutor executor=new ThreadPoolExecutor(
                 poolSize,                       // corePoolSize: threads kept alive even when idle
