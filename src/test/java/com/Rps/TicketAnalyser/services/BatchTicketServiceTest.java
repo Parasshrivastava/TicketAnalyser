@@ -1,6 +1,7 @@
 package com.Rps.TicketAnalyser.services;
 
 import com.Rps.TicketAnalyser.Analyser.fakeTicketAnalyser;
+import com.Rps.TicketAnalyser.Repository.BatchRegistry;
 import com.Rps.TicketAnalyser.Repository.TicketResultStore;
 import com.Rps.TicketAnalyser.domain.ProcessingMode;
 import com.Rps.TicketAnalyser.domain.ProcessingStatus;
@@ -21,7 +22,7 @@ class BatchTicketServiceTest {
     private final ExecutorService executor = Executors.newFixedThreadPool(10);
     private final LlmConcurrencyLimiter limiter = new LlmConcurrencyLimiter(3, 10);
     private final BatchTicketService service = new BatchTicketService(
-            new fakeTicketAnalyser(200l, 200l), limiter , executor, new TicketResultStore());
+            new fakeTicketAnalyser(200l, 200l), limiter , executor, new TicketResultStore(), new BatchRegistry());
 
     private final List<Ticket> tickets = IntStream.range(0, 12)
             .mapToObj(i -> new Ticket("t" + i, "Refund not received " + i, "Still waiting for my refund"))

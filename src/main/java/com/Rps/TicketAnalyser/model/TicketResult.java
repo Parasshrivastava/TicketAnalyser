@@ -44,4 +44,30 @@ public record TicketResult(
         return new TicketResult(t.id(), t.subject(), ProcessingStatus.FAILED, null, error,
                 waitMs, llmMs, Thread.currentThread().getName());
     }
+
+    // ---- Day 3: states a ticket passes through inside an async batch ----
+
+    /** Not picked up by any worker yet. */
+    public static TicketResult pending(Ticket t) {
+        return new TicketResult(t.id(), t.subject(), ProcessingStatus.PENDING, null, null, 0, 0, null);
+    }
+
+    /** A worker has started on it (waiting for a permit, or talking to the LLM). */
+    public static TicketResult processing(Ticket t) {
+        return new TicketResult(t.id(), t.subject(), ProcessingStatus.PROCESSING, null, null, 0, 0,
+                Thread.currentThread().getName());
+    }
+
+    /** Skipped because the batch was cancelled before its LLM call started. */
+    public static TicketResult cancelled(Ticket t, long waitMs) {
+        return new TicketResult(t.id(), t.subject(), ProcessingStatus.CANCELLED, null,
+                "Batch cancelled before this ticket reached the LLM", waitMs, 0,
+                Thread.currentThread().getName());
+    }
+
+    public boolean isFinished() {
+        return status == ProcessingStatus.SUCCESS
+                || status == ProcessingStatus.FAILED
+                || status == ProcessingStatus.CANCELLED;
+    }
 }

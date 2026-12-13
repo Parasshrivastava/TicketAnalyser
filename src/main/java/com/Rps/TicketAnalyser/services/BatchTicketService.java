@@ -1,11 +1,11 @@
 package com.Rps.TicketAnalyser.services;
 
+import com.Rps.TicketAnalyser.ExceptionHandler.TicketCancelledException;
+import com.Rps.TicketAnalyser.Repository.BatchRegistry;
 import com.Rps.TicketAnalyser.Repository.TicketResultStore;
-import com.Rps.TicketAnalyser.domain.ProcessingMode;
-import com.Rps.TicketAnalyser.domain.ProcessingStatus;
-import com.Rps.TicketAnalyser.domain.Ticket;
-import com.Rps.TicketAnalyser.domain.TicketAnalysis;
+import com.Rps.TicketAnalyser.domain.*;
 import com.Rps.TicketAnalyser.model.BatchResult;
+import com.Rps.TicketAnalyser.model.BatchSnapshot;
 import com.Rps.TicketAnalyser.model.TicketResult;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -37,15 +37,72 @@ public class BatchTicketService {
 
     private final TicketResultStore ticketResultStore;
 
+    private final BatchRegistry registry;
+
     public BatchTicketService(TicketAnalyser analyser,
                               LlmConcurrencyLimiter limiter,
                               @Qualifier("ticketExecutor") ExecutorService executorService,
-                              TicketResultStore ticketResultStore) {
+                              TicketResultStore ticketResultStore,
+                              BatchRegistry registry
+    ) {
             this.analyser = analyser;
             this.limiter = limiter;
             this.executorService = executorService;
             this.ticketResultStore = ticketResultStore;
+            this.registry = registry;
     }
+
+    /**
+     * Start processing in the background and return at once.
+     */
+
+    public Batch submitBatch(List<Ticket> tickets) {
+        Batch batch = new Batch(tickets);
+
+        // Register BEFORE starting any work, so a GET that arrives a microsecond
+        // later already finds the batch.
+        registry.register(batch);
+
+        List<CompletableFuture<TicketResult>> futures = new ArrayList<>();
+
+        for (Ticket ticket : batch.tickets()) {
+            try {
+                futures.add(CompletableFuture.supplyAsync(() -> processOne(ticket,batch), executorService));
+            } catch (RejectedExecutionException e) {
+                /*
+                 * The pool's queue is full (AbortPolicy from ExecutorConfig).
+                 * Don't crash the request: mark this ticket FAILED and go on.
+                 * Day 4 looks at rejection policies properly.
+                 */
+                TicketResult result = TicketResult.failure(ticket, "Server busy: work queue is full", 0, 0);
+                ticketResultStore.save(result);
+                batch.recordResult(result);
+            }
+        }
+
+        /*
+         * whenComplete = "when this finishes, run this callback". It does NOT block.
+         *
+         * Compare with Day 2, where we called allOf(...).join() and the HTTP
+         * thread sat waiting. Here we only REGISTER what should happen at the
+         * end, then return immediately. The callback runs later, on whichever
+         * worker thread finishes the last ticket.
+         */
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .whenComplete((ignored, ex) -> {
+                    batch.finish();
+                    BatchSnapshot s = batch.snapshot();
+                    logger.info("Batch {} {}: {} ok, {} failed, {} cancelled in {} ms [finished on {}]",
+                            s.batchId(), s.status(), s.succeeded(), s.failed(), s.cancelled(),
+                            s.elapsedMs(), Thread.currentThread().getName());
+                });
+
+        logger.info("Batch {} accepted with {} tickets [request thread {} returns now]",
+                batch.id(), tickets.size(), Thread.currentThread().getName());
+        return batch;
+
+    }
+
 
     public BatchResult process(List<Ticket> tickets , ProcessingMode mode){
 
@@ -62,6 +119,7 @@ public class BatchTicketService {
         return summarise(mode, ticketResults, wallClockMs);
     }
 
+
     // ------------------------------------------------------------------
     // Mode 1: SEQUENTIAL. The baseline we're trying to beat.
     // ------------------------------------------------------------------
@@ -69,7 +127,7 @@ public class BatchTicketService {
     private List<TicketResult> processSequently(List<Ticket> tickets) {
         List<TicketResult> result= new ArrayList<>(tickets.size());
         for(Ticket t :tickets) {
-            result.add(processOne(t));
+            result.add(processOne(t,null));
         }
         return result;
     }
@@ -81,7 +139,7 @@ public class BatchTicketService {
     private List<TicketResult> processWithExecutor(List<Ticket> tickets) {
         List<Callable<TicketResult>> tasks = new ArrayList<>(tickets.size());
         for(Ticket t : tickets){
-            tasks.add(() -> processOne(t));
+            tasks.add(() -> processOne(t,null));
         }
         List<TicketResult> results = new ArrayList<>(tickets.size());
         try{
@@ -126,7 +184,7 @@ public class BatchTicketService {
          */
 
 
-        List<CompletableFuture<TicketResult>> futures = tickets.stream().map(ticket -> CompletableFuture.supplyAsync(() -> processOne(ticket), executorService))
+        List<CompletableFuture<TicketResult>> futures = tickets.stream().map(ticket -> CompletableFuture.supplyAsync(() -> processOne(ticket,null), executorService))
                 .toList();
 
         /*
@@ -157,7 +215,7 @@ public class BatchTicketService {
     // ------------------------------------------------------------------
 
 
-    private TicketResult processOne(Ticket ticket){
+    private TicketResult processOne(Ticket ticket ,Batch batch){
         long requestedAt = System.nanoTime();
         /*
          * Why a one-element array? A lambda may only use local variables that
@@ -168,8 +226,22 @@ public class BatchTicketService {
          */
         long[] llmStartedAt = {0};
         TicketResult result;
+        if (batch != null) {
+            // SAFE POINT 1: cancelled while this task sat in the executor queue?
+            if (batch.isCancelRequested()) {
+                throw new TicketCancelledException();
+            }
+            batch.markTicketStarted(ticket);
+        }
         try {
             TicketAnalysis analysis =limiter.call(()->{
+
+                // SAFE POINT 2: we may have waited a long time for a permit.
+                // Check again right before spending money on an LLM call.
+                // (Throwing here is fine: the limiter's finally still releases the permit.)
+                if (batch != null && batch.isCancelRequested()) {
+                    throw new TicketCancelledException();
+                }
                 llmStartedAt[0] = System.nanoTime(); // permit acquired, LLM call starts now
                 return analyser.analyze(ticket);
             });
@@ -188,6 +260,9 @@ public class BatchTicketService {
                     toMs(waitEnd - requestedAt), toMs(end - waitEnd));
         }
         ticketResultStore.save(result); // ConcurrentHashMap: safe to call from many threads
+        if (batch != null) {
+            batch.recordResult(result); // updates the atomic progress counters
+        }
         return result;
     }
 

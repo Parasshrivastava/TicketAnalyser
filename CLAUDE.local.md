@@ -359,3 +359,208 @@ Logging fix confirmed: the app log now has DEBUG lines from the project's own cl
 `DEBUG ... c.R.T.services.LlmConcurrencyLimiter : LLM slot acquired, in-flight=1 [http-nio-8090-exec-9]`.
 
 Still open (from 3.8): `limiter.resetStats()` per batch makes `peakConcurrentLlm` unreliable when batches overlap; reply quality with `llama3.2:3b`.
+
+
+### 3.10 Async batch API tested (2026-12-13)
+New code under test: `AsyncBatchController` (`@RequestMapping("/api/tickets/batches")`), `Batch` (live state: `AtomicReference<BatchStatus>`, `volatile cancelRequested`, atomic counters, `ConcurrentHashMap` of results), `BatchStatus` (`QUEUED → RUNNING → COMPLETED | CANCELLED`), `BatchRegistry`, `BatchSnapshot`, `TicketCancelledException`, and `BatchTicketService.submitBatch(...)` (one `CompletableFuture.supplyAsync` per ticket, then `allOf(...).whenComplete(batch.finish())`, with no blocking on the request thread).
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/tickets/batches` | submit a batch; returns 202 with `batchId`, `statusUrl`, `cancelUrl` |
+| `GET /api/tickets/batches/{batchId}` | poll a `BatchSnapshot` (status, counters, progressPercent, per-ticket results) |
+| `POST /api/tickets/batches/{batchId}/cancel` | cooperative cancel: 202 if running, 409 if already finished |
+
+**Unit tests:** `./mvnw test` gave **9 of 10 passing**. The failing test is
+`AsyncBatchTest.cancelSkipsTicketsThatHaveNotReachedTheLlm`, at `AsyncBatchTest.java:87`:
+```
+org.opentest4j.AssertionFailedError: expected: CANCELLED but was: COMPLETED
+```
+`submitReturnsImmediatelyAndCompletesInBackground` and `progressIsVisibleWhileRunning` pass.
+
+**API test setup:** `fake` profile on port 8090.
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=fake -Dspring-boot.run.arguments="--server.port=8090"
+B=http://localhost:8090/api/tickets; H="Content-Type: application/json"
+```
+Because of bug 1 below, JSON submits fail, so the async batches were sent as **form parameters**:
+`tickets[0].subject=Refund+not+received+0&tickets[0].description=Still+waiting&tickets[1].subject=...`
+
+#### Requests and responses
+
+**1. Sync batch regression**, `POST $B/batch?mode=EXECUTOR` with `batch.json` (6 tickets, see 3.9): **HTTP 200**, 5.6 s
+```json
+{"mode":"EXECUTOR","total":6,"succeeded":6,"failed":0,"wallClockMs":5515,"sumOfLlmMs":12433,"speedup":2.25,"maxConcurrentLlm":3,"peakConcurrentLlm":3,"results":[...]}
+```
+`POST $B/batch` with `{"tickets":[{"subject":"","description":"x"}]}`: **HTTP 400**
+```json
+{"detail":"tickets[0].subject: subject is required","status":400,"title":"Invalid ticket"}
+```
+`POST $B/batch?mode=FOO`: **HTTP 400**
+```json
+{"detail":"Invalid value 'FOO' for parameter 'mode'. Allowed values: SEQUENTIAL, EXECUTOR, COMPLETABLE_FUTURE","status":400,"title":"Invalid parameter"}
+```
+
+**2. Async submit with a JSON body (bug 1)**
+```bash
+curl -i -X POST $B/batches -H "$H" -d @batch.json
+```
+**HTTP 400**, even though the body has 6 valid tickets:
+```json
+{"detail":"tickets: tickets list cannot be empty","status":400,"title":"Invalid ticket"}
+```
+
+**3. Submit at the URL from the demo script (bug 2)**
+```bash
+curl -X POST http://localhost:8090/api/batches -H "$H" -d @samples/batch-20.json
+```
+**HTTP 404**
+```json
+{"timestamp":"2026-12-12T19:23:46.441Z","status":404,"error":"Not Found","path":"/api/batches"}
+```
+
+**4. Async submit with form params**, 1 ticket:
+```bash
+curl -i -X POST $B/batches -d "tickets[0].subject=Refund&tickets[0].description=late"
+```
+**HTTP 202**
+```
+Location: /api/batches/bd0c90b2-7d8b-48f1-add0-d31dae37ceeb
+{"batchId":"bd0c90b2-7d8b-48f1-add0-d31dae37ceeb","status":"RUNNING","total":1,
+ "statusUrl":"/api/batches/bd0c90b2-...","cancelUrl":"/api/batches/bd0c90b2-.../cancel"}
+```
+Following the returned `statusUrl` (`GET http://localhost:8090/api/batches/{id}`) gave **HTTP 404** (bug 2).
+
+**5. Polling a 6-ticket batch (form params) once per second**, `GET $B/batches/90b9cef0-...`, all **HTTP 200**:
+| Poll | status | completed | succeeded | progressPercent | elapsedMs |
+|---|---|---|---|---|---|
+| 1 | RUNNING | 1/6 | 1 | 16 | 1086 |
+| 2 | RUNNING | 4/6 | 4 | 66 | 4129 |
+| 3 to 6 | COMPLETED | 6/6 | 6 | 100 | 5530 |
+
+Final snapshot (trimmed):
+```json
+{"status":"COMPLETED","cancelRequested":false,"total":6,"completed":6,"succeeded":6,"failed":0,"cancelled":0,
+ "progressPercent":100,"startedAt":"2026-12-12T19:23:48.688Z","finishedAt":"2026-12-12T19:23:54.219Z","elapsedMs":5530,
+ "results":[ 6 x {"status":"SUCCESS", ...} ]}
+```
+- `POST $B/batches/{id}/cancel` on that finished batch: **HTTP 409** (correct).
+- `GET $B/results/{ticketId}` for a ticket from it: **HTTP 200** (correct).
+
+**6. Cancel a running 30-ticket batch (bug 3).** Submitted 30 tickets, waited 3 s, then sent the cancel.
+```
+[3s]  RUNNING   cancelRequested=false  completed=6/30  ok=6  failed=0 cancelled=0  20%
+POST $B/batches/{id}/cancel  ->  HTTP 202
+[+1s] COMPLETED cancelRequested=true   completed=17/30 ok=10 failed=7 cancelled=0 56%
+[+2s .. +5s]  unchanged: COMPLETED, 17/30, 56%
+```
+Per-ticket states in the final snapshot:
+```
+10 SUCCESS
+ 7 FAILED   (error: "cancelled")
+13 PENDING  (never updated)
+```
+App log: `Ticket ... failed: cancelled` (WARN, x7), then
+`Batch 5f405913-... COMPLETED: 10 ok, 7 failed, 0 cancelled in 7115 ms`.
+A second `POST .../cancel` gave **HTTP 409**.
+
+**Expected:** status `CANCELLED`, `cancelled > 0`, `succeeded + failed + cancelled = 30`, progress 100%.
+
+**7. Error cases**
+| Request | HTTP | Response |
+|---|---|---|
+| `GET $B/batches/nope` | 404 | empty body |
+| `POST $B/batches/nope/cancel` | 404 | empty body |
+| `POST $B/batches` with no body | 400 | `{"detail":"tickets: tickets list cannot be empty","status":400,"title":"Invalid ticket"}` |
+| `POST $B/batches -d "tickets[0].subject=&tickets[0].description=x"` | 400 | `{"detail":"tickets[0].subject: subject is required","status":400,"title":"Invalid ticket"}` |
+
+#### Summary
+| Feature | Works? |
+|---|---|
+| Sync `POST /api/tickets/batch` (all modes, validation, `mode` errors) | yes |
+| Async submit returns 202 at once, work runs in background | yes (form params only) |
+| Async submit with a JSON body | **no, bug 1** |
+| `Location` / `statusUrl` / `cancelUrl` / demo-script URL | **no, bug 2** |
+| Polling progress (`RUNNING` → `COMPLETED`, counters, percent) | yes |
+| Cancel a finished batch → 409; unknown id → 404 | yes |
+| Cancel a running batch | **no, bug 3** |
+
+#### Bugs (open)
+1. **Async submit ignores the JSON body.** `AsyncBatchController.submitBatch(@Valid BatchRequest request)` has no `@RequestBody`, so Spring binds `BatchRequest` from form/query parameters. The `tickets` list is null, and every JSON request gets 400 "tickets list cannot be empty".
+   **Fix:** `submitBatch(@Valid @RequestBody BatchRequest request)`.
+2. **URL mismatch.** The controller is mapped at `/api/tickets/batches`, but `statusUrl`, `cancelUrl`, the `Location` header and `day3-demo.sh` all use `/api/batches/...`, so they return 404.
+   **Fix:** change `@RequestMapping` to `"/api/batches"` (this matches the demo script), or build `statusUrl` from `/api/tickets/batches/`.
+3. **Cancellation produces FAILED and PENDING tickets instead of CANCELLED.** In `BatchTicketService.processOne`:
+   - Safe point 1 (`if (batch.isCancelRequested()) throw new TicketCancelledException()`) is **before** the `try`. The exception escapes, the future completes exceptionally, and `batch.recordResult(...)` is never called. The ticket stays `PENDING` forever, and `completed` never reaches `total` (progress stuck at 56%).
+   - Safe point 2 (inside `limiter.call`) throws `TicketCancelledException`, which the general `catch (Exception e)` turns into `TicketResult.failure(..., "cancelled")`, so it is counted as **FAILED**.
+   - Because `cancelled` stays 0, `Batch.finish()` picks `COMPLETED` instead of `CANCELLED`. This is the failing unit test.
+
+   **Fix:**
+   - At safe point 1, build `TicketResult.cancelled(ticket, 0)`, save and record it, then `return` it, instead of throwing.
+   - Add `catch (TicketCancelledException e)` **before** `catch (Exception e)` that builds `TicketResult.cancelled(ticket, waitMs)`.
+4. **`day3-demo.sh` won't run as is:** it targets port 8080, `/api/batches` (bug 2) and a JSON body (bug 1). It also needs `python`, which is not on PATH in every shell here.
+
+Still open from earlier: `limiter.resetStats()` per batch (3.8 item 3); reply quality with `llama3.2:3b`.
+
+
+### 3.11 Async batch API with real Ollama (2026-12-13)
+Section 3.10 used only the `fake` profile. This retest uses the **default profile** (`SpringAiTicketAnalyser`, Ollama `llama3.2:3b`) on port 8091:
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="--server.port=8091"
+B=http://localhost:8091/api/tickets
+```
+The log confirmed `No active profile set, falling back to 1 default profile: "default"`. No code had changed, so bugs 1 to 3 from 3.10 were still present.
+
+**1. JSON submit:** `POST $B/batches` with `batch.json`: **HTTP 400** `{"detail":"tickets: tickets list cannot be empty",...}`. Same as bug 1.
+
+**2. Form submit, 6 tickets** (the same 6 tickets as `batch.json`, sent as `tickets[i].subject` / `tickets[i].description` form fields):
+**HTTP 202 in 0.13 s.** The request thread returned at once while the LLM work ran in the background.
+```json
+{"batchId":"c44a24a1-447d-4383-ba84-110cc286dc11","status":"RUNNING","total":6,
+ "statusUrl":"/api/batches/c44a24a1-...","cancelUrl":"/api/batches/c44a24a1-.../cancel"}
+```
+Polling `GET $B/batches/{id}` every 5 s (all HTTP 200):
+| elapsedMs | status | completed | progress |
+|---|---|---|---|
+| 0 to ~20 s | RUNNING | 0/6 | 0% |
+| 43333 | RUNNING | 2/6 | 33% |
+| 55859 | RUNNING | 3/6 | 50% |
+| 68559 | RUNNING | 4/6 | 66% |
+| 81204 | RUNNING | 5/6 | 83% |
+| **84727** | **COMPLETED** | 6/6 | 100% |
+
+App log: `Batch c44a24a1-... COMPLETED: 6 ok, 0 failed, 0 cancelled in 84727 ms [finished on ticket-worker-6]`.
+
+Per-ticket results:
+| Ticket | Category / Priority | Correct? | waitMs | llmMs | thread |
+|---|---|---|---|---|---|
+| Payment deducted | PAYMENT / CRITICAL | yes | 5 | 41272 | ticket-worker-1 |
+| Refund not received | TECHNICAL_ISSUE / MEDIUM | no, should be REFUND | 2 | 54623 | ticket-worker-2 |
+| Cannot log in | LOGIN_ACCOUNT / HIGH | yes | 5 | 30642 | ticket-worker-3 |
+| App crash | TECHNICAL_ISSUE / MEDIUM | category yes, priority arguably HIGH | 30647 | 36215 | ticket-worker-4 |
+| Change phone number | TECHNICAL_ISSUE / LOW | no, should be ACCOUNT_CHANGE | 41275 | 34951 | ticket-worker-5 |
+| Question (ship to Nepal) | LOGIN_ACCOUNT / LOW | no, should be OTHER | 54624 | 30099 | ticket-worker-6 |
+
+- **Concurrency is correct:** tickets 1 to 3 started at once (waitMs ≈ 0). Tickets 4 to 6 each waited for a semaphore permit, and each started the moment one of the first three finished (waitMs 30647 ≈ ticket 3's llmMs 30642, 41275 ≈ ticket 1's 41272, 54624 ≈ ticket 2's 54623). This shows the fair semaphore handing over permits in FIFO order.
+- **Timing:** wall clock 84.7 s against a sum of LLM time of 227.8 s, about **2.7x** faster than one-by-one. Each LLM call took 30 to 55 s when 3 ran in parallel, compared with 10 to 25 s for a single call (see 3.7, 3.8).
+- **Quality:** 3 of 6 categories wrong. Replies again had placeholders and stray characters (`Dear [Customer Name]`, `Dear \n\n`, `Dear ¶hlanie`). The "ship to Nepal" reply made up a shipping policy ("We do ship to Nepal, but ... international shipping rates").
+
+**3. Cancel a running batch with Ollama:** 6 refund tickets, cancel sent after 10 s.
+```
+[10s]  RUNNING  cancelRequested=false completed=1/6 ok=1
+POST $B/batches/{id}/cancel -> HTTP 202
+[+5s]  RUNNING  cancelRequested=true  completed=1/6 ok=1 failed=0
+[+10s] RUNNING  cancelRequested=true  completed=4/6 ok=2 failed=2
+[+20s] RUNNING  cancelRequested=true  completed=5/6 ok=3 failed=2
+[+25s] COMPLETED cancelRequested=true completed=6/6 ok=4 failed=2 cancelled=0  100%
+```
+Per-ticket states: 4 SUCCESS (REFUND/MEDIUM x3, TECHNICAL_ISSUE/MEDIUM x1), and 2 FAILED with
+`{"status":"FAILED","analysis":null,"error":"cancelled","waitMs":20291,"llmMs":0,"threadName":"ticket-worker-9"}`.
+A second cancel gave **HTTP 409**.
+App log: `Ticket ... failed: cancelled` (x2), then `Batch 347503fc-... COMPLETED: 4 ok, 2 failed, 0 cancelled in 42024 ms`.
+
+What this shows:
+- Cooperative cancel **works in principle**. The 3 tickets already talking to the LLM, plus the 4th (it got a permit before the cancel), were allowed to finish. The 2 tickets still waiting for a permit skipped the LLM call (`llmMs: 0`), so no LLM time was wasted on them.
+- **Bug 3 confirmed with real LLM:** the skipped tickets are recorded as **FAILED** (`error: "cancelled"`) instead of **CANCELLED**, so `cancelled=0` and the batch ends `COMPLETED` instead of `CANCELLED`.
+- **No PENDING tickets here, unlike 3.10.** With only 6 tickets, all of them got a worker thread at once (pool size 10), so they all passed safe point 1 before the cancel and waited at safe point 2 (the semaphore). The "stuck in PENDING" half of bug 3 only shows up when a batch has **more tickets than the pool size (10)**, which is why the 30-ticket fake run in 3.10 hit it.
+
+**Conclusion:** with real Ollama the async API behaves the same as with the fake analyser. Background processing, polling, the 3-permit limit and the 202/409/404 codes all work. Bugs 1, 2 and 3 from 3.10 apply equally (nothing profile-specific). The extra problem with Ollama is classification and reply quality from `llama3.2:3b`, plus about 30 to 55 s per call when 3 run in parallel.
